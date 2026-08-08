@@ -39,10 +39,10 @@ def new_doc(document):
 	return doc
 
 
-class TallyMigration(Document):
+class GCTallyMigration(Document):
 	def validate(self):
 		failed_import_log = json.loads(self.failed_import_log)
-		sorted_failed_import_log = sorted(failed_import_log, key=lambda row: row["doc"]["creation"])
+		sorted_failed_import_log = sorted(failed_import_log, key=lambda row: row["doc"].get("creation") or "")
 		self.failed_import_log = json.dumps(sorted_failed_import_log)
 
 	def autoname(self):
@@ -424,22 +424,40 @@ class TallyMigration(Document):
 			self.set_status()
 
 	def _process_day_book_data(self):
+		# Voucher types that map to Sales Invoice
+		SALES_VOUCHER_TYPES = [
+			"Sales", "Credit Note",
+			"GST SALES", "SLEEP STUDY", "Rental Income", "Delivery Note",
+		]
+		# Voucher types that map to Purchase Invoice
+		PURCHASE_VOUCHER_TYPES = [
+			"Purchase", "Debit Note",
+			"PURCHASE", "PURCHASE - 5%", "PURCHASE - 18%", "Purchase Assets",
+		]
+		# Voucher types that map to Purchase Order
+		PURCHASE_ORDER_TYPES = ["Purchase Order"]
+		# Everything else → Journal Entry
+		# (Journal, Contra, Receipt, Payment, BANK PAYMENT, CASH PAYMENT,
+		#  UPI RECEIPT, CASH RECEIPT, BANK RECEIPT, CARD RECEIPT,
+		#  Stock Journal, Memorandum, etc.)
+
 		def get_vouchers(collection):
 			vouchers = []
 			for voucher in collection.find_all("VOUCHER"):
 				if voucher.ISCANCELLED.string.strip() == "Yes":
 					continue
+				vtype = voucher.VOUCHERTYPENAME.string.strip()
 				inventory_entries = (
 					voucher.find_all("INVENTORYENTRIES.LIST")
 					+ voucher.find_all("ALLINVENTORYENTRIES.LIST")
 					+ voucher.find_all("INVENTORYENTRIESIN.LIST")
 					+ voucher.find_all("INVENTORYENTRIESOUT.LIST")
+					+ voucher.find_all("INVENTORYALLOCATIONS.LIST")
 				)
-				if (
-					voucher.VOUCHERTYPENAME.string.strip() not in ["Journal", "Receipt", "Payment", "Contra", "Sales"]
-					and inventory_entries
-				):
+				if (vtype in SALES_VOUCHER_TYPES or vtype in PURCHASE_VOUCHER_TYPES) and inventory_entries:
 					function = voucher_to_invoice
+				elif vtype in PURCHASE_ORDER_TYPES:
+					function = voucher_to_purchase_order
 				else:
 					function = voucher_to_journal_entry
 				try:
@@ -486,22 +504,60 @@ class TallyMigration(Document):
 			}
 			return journal_entry
 
+		def voucher_to_purchase_order(voucher):
+			inventory_entries = (
+				voucher.find_all("INVENTORYENTRIES.LIST")
+				+ voucher.find_all("ALLINVENTORYENTRIES.LIST")
+				+ voucher.find_all("INVENTORYENTRIESIN.LIST")
+				+ voucher.find_all("INVENTORYENTRIESOUT.LIST")
+				+ voucher.find_all("INVENTORYALLOCATIONS.LIST")
+			)
+			items = []
+			for entry in inventory_entries:
+				try:
+					qty_str, uom = entry.ACTUALQTY.string.strip().split()
+					rate_str = entry.RATE.string.strip().split("/")[0]
+					items.append({
+						"item_code": entry.STOCKITEMNAME.string.strip(),
+						"description": entry.STOCKITEMNAME.string.strip(),
+						"qty": qty_str.strip(),
+						"uom": uom.strip(),
+						"rate": rate_str,
+						"conversion_factor": 1,
+						"schedule_date": voucher.DATE.string.strip(),
+					})
+				except Exception:
+					pass
+			if not items:
+				return None
+			return {
+				"doctype": "Purchase Order",
+				"supplier": voucher.PARTYNAME.string.strip() if voucher.PARTYNAME else "",
+				"tally_guid": voucher.GUID.string.strip(),
+				"tally_voucher_no": voucher.VOUCHERNUMBER.string.strip() if voucher.VOUCHERNUMBER else "",
+				"transaction_date": voucher.DATE.string.strip(),
+				"schedule_date": voucher.DATE.string.strip(),
+				"items": items,
+				"company": self.erpnext_company,
+				"currency": "INR",
+				"set_posting_time": 1,
+			}
+
 		def voucher_to_invoice(voucher):
-			if voucher.VOUCHERTYPENAME.string.strip() in ["Sales", "Credit Note"]:
+			vtype = voucher.VOUCHERTYPENAME.string.strip()
+			if vtype in SALES_VOUCHER_TYPES:
 				doctype = "Sales Invoice"
 				party_field = "customer"
 				account_field = "debit_to"
 				account_name = encode_company_abbr(self.tally_debtors_account, self.erpnext_company)
 				price_list_field = "selling_price_list"
-			elif voucher.VOUCHERTYPENAME.string.strip() in ["Purchase", "Debit Note"]:
+			elif vtype in PURCHASE_VOUCHER_TYPES:
 				doctype = "Purchase Invoice"
 				party_field = "supplier"
 				account_field = "credit_to"
 				account_name = encode_company_abbr(self.tally_creditors_account, self.erpnext_company)
 				price_list_field = "buying_price_list"
 			else:
-				# Do not handle vouchers other than "Purchase", "Debit Note", "Sales" and "Credit Note"
-				# Do not handle Custom Vouchers either
 				return
 
 			invoice = {
@@ -527,6 +583,7 @@ class TallyMigration(Document):
 				+ voucher.find_all("ALLINVENTORYENTRIES.LIST")
 				+ voucher.find_all("INVENTORYENTRIESIN.LIST")
 				+ voucher.find_all("INVENTORYENTRIESOUT.LIST")
+				+ voucher.find_all("INVENTORYALLOCATIONS.LIST")
 			)
 			if doctype == "Sales Invoice":
 				account_field = "income_account"
@@ -534,7 +591,22 @@ class TallyMigration(Document):
 				account_field = "expense_account"
 			items = []
 			for entry in inventory_entries:
+				# ACTUALQTY can be missing on some Tally voucher types — skip the entry
+				if not entry.ACTUALQTY or not entry.ACTUALQTY.string:
+					continue
 				qty, uom = entry.ACTUALQTY.string.strip().split()
+				# RATE format: "34700.00/Nos" — take the numeric part
+				rate_str = ""
+				if entry.RATE and entry.RATE.string:
+					rate_str = entry.RATE.string.strip().split("/")[0]
+				# Try ACCOUNTINGALLOCATIONS.LIST first, fall back to GSTLEDGERSOURCE
+				acct_allocs = entry.find_all("ACCOUNTINGALLOCATIONS.LIST")
+				if acct_allocs:
+					ledger_name = acct_allocs[0].LEDGERNAME.string.strip()
+				elif entry.GSTLEDGERSOURCE:
+					ledger_name = entry.GSTLEDGERSOURCE.string.strip()
+				else:
+					ledger_name = self.tally_creditors_account if doctype == "Purchase Invoice" else self.tally_debtors_account
 				items.append(
 					{
 						"item_code": entry.STOCKITEMNAME.string.strip(),
@@ -542,11 +614,12 @@ class TallyMigration(Document):
 						"qty": qty.strip(),
 						"uom": uom.strip(),
 						"conversion_factor": 1,
-						"price_list_rate": entry.RATE.string.strip().split("/")[0],
+						"rate": rate_str,
+						"price_list_rate": rate_str,
 						"cost_center": self.default_cost_center,
 						"warehouse": self.default_warehouse,
 						account_field: encode_company_abbr(
-							entry.find_all("ACCOUNTINGALLOCATIONS.LIST")[0].LEDGERNAME.string.strip(),
+							ledger_name,
 							self.erpnext_company,
 						),
 					}
@@ -601,7 +674,10 @@ class TallyMigration(Document):
 		def create_fiscal_years(vouchers):
 			from frappe.utils.data import add_years, getdate
 
-			earliest_date = getdate(min(voucher["posting_date"] for voucher in vouchers))
+			earliest_date = getdate(min(
+				voucher.get("posting_date") or voucher.get("transaction_date")
+				for voucher in vouchers
+			))
 			oldest_year = frappe.get_all(
 				"Fiscal Year", fields=["year_start_date", "year_end_date"], order_by="year_start_date"
 			)[0]
@@ -619,7 +695,7 @@ class TallyMigration(Document):
 		def create_custom_fields():
 			_create_custom_fields(
 				{
-					("Journal Entry", "Purchase Invoice", "Sales Invoice"): [
+					("Journal Entry", "Purchase Invoice", "Sales Invoice", "Purchase Order"): [
 						{
 							"fieldtype": "Data",
 							"fieldname": "tally_guid",
@@ -637,16 +713,17 @@ class TallyMigration(Document):
 			)
 
 		def create_price_list():
-			frappe.get_doc(
-				{
-					"doctype": "Price List",
-					"price_list_name": "Tally Price List",
-					"selling": 1,
-					"buying": 1,
-					"enabled": 1,
-					"currency": "INR",
-				}
-			).insert()
+			if not frappe.db.exists("Price List", "Tally Price List"):
+				frappe.get_doc(
+					{
+						"doctype": "Price List",
+						"price_list_name": "Tally Price List",
+						"selling": 1,
+						"buying": 1,
+						"enabled": 1,
+						"currency": "INR",
+					}
+				).insert()
 
 		try:
 			frappe.db.set_value(
@@ -703,6 +780,30 @@ class TallyMigration(Document):
 
 		for index, voucher in enumerate(chunk, start=start):
 			try:
+				doctype = voucher.get("doctype")
+				tally_guid = voucher.get("tally_guid", "")
+				tally_voucher_no = voucher.get("tally_voucher_no", "")
+				posting_date = voucher.get("posting_date") or voucher.get("transaction_date", "")
+
+				# Dup check: tally_guid is the primary key (Tally GUIDs are globally unique).
+				# Fall back to (doctype + voucher_no + date) for records missing a guid.
+				already_exists = False
+				if tally_guid:
+					already_exists = bool(
+						frappe.db.exists(doctype, {"tally_guid": tally_guid})
+					)
+				elif tally_voucher_no and posting_date:
+					already_exists = bool(
+						frappe.db.exists(doctype, {
+							"tally_voucher_no": tally_voucher_no,
+							"posting_date": posting_date,
+						})
+					)
+
+				if already_exists:
+					self.publish("Importing Vouchers", _("{} of {}").format(index, total), index, total)
+					continue
+
 				voucher_doc = frappe.get_doc(voucher)
 				voucher_doc.insert()
 				voucher_doc.submit()
@@ -713,10 +814,12 @@ class TallyMigration(Document):
 				self.log(voucher_doc)
 
 		if is_last:
-			self.status = ""
-			self.is_day_book_data_imported = 1
-			self.save()
-			frappe.db.set_value("Price List", "Tally Price List", "enabled", 0)
+			frappe.db.set_value(self.doctype, self.name, {
+				"status": "",
+				"is_day_book_data_imported": 1,
+			})
+			# Keep Price List enabled so re-imports don't fail on stock PIs
+			# frappe.db.set_value("Price List", "Tally Price List", "enabled", 0)
 		frappe.flags.in_migrate = False
 
 	@frappe.whitelist()
@@ -746,7 +849,7 @@ class TallyMigration(Document):
 				doc = data.as_dict()
 				failed_import_log.append({"doc": doc, "exc": traceback.format_exc()})
 				self.failed_import_log = json.dumps(failed_import_log, separators=(",", ":"))
-				self.save()
+				self.save(ignore_version=True)
 				frappe.db.commit() # nosemgrep
 
 		else:

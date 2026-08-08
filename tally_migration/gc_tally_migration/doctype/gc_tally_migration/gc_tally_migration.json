@@ -257,8 +257,8 @@
  "links": [],
  "modified": "2026-05-19 15:16:14.942799",
  "modified_by": "Administrator",
- "module": "Tally Migration",
- "name": "Tally Migration",
+ "module": "GC Tally Migration",
+ "name": "GC Tally Migration",
  "owner": "Administrator",
  "permissions": [
   {

@@ -3,7 +3,7 @@
 
 frappe.provide("erpnext.tally_migration");
 
-frappe.ui.form.on("Tally Migration", {
+frappe.ui.form.on("GC Tally Migration", {
     onload: function (frm) {
         let reload_status = true;
         frappe.realtime.on("tally_migration_progress_update", function (data) {
@@ -31,7 +31,7 @@ frappe.ui.form.on("Tally Migration", {
                                     ),
                                     "<a href='/app/error-log' class='variant-click'>Error Log</a>",
                                 ]),
-                                title: __("Tally Migration Error"),
+                                title: __("GC Tally Migration Error"),
                                 indicator: "red",
                             });
                         }
