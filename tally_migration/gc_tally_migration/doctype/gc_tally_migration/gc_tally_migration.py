@@ -427,12 +427,14 @@ class GCTallyMigration(Document):
 		# Voucher types that map to Sales Invoice
 		SALES_VOUCHER_TYPES = [
 			"Sales", "Credit Note",
-			"GST SALES", "SLEEP STUDY", "Rental Income", "Delivery Note",
+			"GST SALES", "SLEEP STUDY", "Rental Income", 
+			"NORMAL SLEEP STUDY", "ADVANCED SLEEP STUDY", "Normal Sleep Study - KA",
+			"Consulting Fee", "Machine Installation Charges",
 		]
 		# Voucher types that map to Purchase Invoice
 		PURCHASE_VOUCHER_TYPES = [
 			"Purchase", "Debit Note",
-			"PURCHASE", "PURCHASE - 5%", "PURCHASE - 18%", "Purchase Assets",
+			"PURCHASE", "PURCHASE - 5%", "PURCHASE - 18%", "Purchase Assets", "PURCHASE 12%",
 		]
 		# Voucher types that map to Purchase Order
 		PURCHASE_ORDER_TYPES = ["Purchase Order"]
@@ -446,7 +448,12 @@ class GCTallyMigration(Document):
 			for voucher in collection.find_all("VOUCHER"):
 				if voucher.ISCANCELLED.string.strip() == "Yes":
 					continue
+				# Optional vouchers are memoranda in Tally (not posted to the books); Delivery Notes are inventory-only
+				if voucher.ISOPTIONAL and voucher.ISOPTIONAL.string and voucher.ISOPTIONAL.string.strip() == "Yes":
+					continue
 				vtype = voucher.VOUCHERTYPENAME.string.strip()
+				if vtype == "Delivery Note":
+					continue
 				inventory_entries = (
 					voucher.find_all("INVENTORYENTRIES.LIST")
 					+ voucher.find_all("ALLINVENTORYENTRIES.LIST")
@@ -480,7 +487,7 @@ class GCTallyMigration(Document):
 					"account": encode_company_abbr(entry.LEDGERNAME.string.strip(), self.erpnext_company),
 					"cost_center": self.default_cost_center,
 				}
-				if entry.ISPARTYLEDGER.string.strip() == "Yes":
+				if entry.ISPARTYLEDGER.string.strip() == "Yes" or not frappe.db.exists("Account", account["account"]):
 					party_details = get_party(entry.LEDGERNAME.string.strip())
 					if party_details:
 						party_type, party_account = party_details
@@ -532,7 +539,7 @@ class GCTallyMigration(Document):
 				return None
 			return {
 				"doctype": "Purchase Order",
-				"supplier": voucher.PARTYNAME.string.strip() if voucher.PARTYNAME else "",
+				"supplier": get_party_name(voucher),
 				"tally_guid": voucher.GUID.string.strip(),
 				"tally_voucher_no": voucher.VOUCHERNUMBER.string.strip() if voucher.VOUCHERNUMBER else "",
 				"transaction_date": voucher.DATE.string.strip(),
@@ -542,6 +549,13 @@ class GCTallyMigration(Document):
 				"currency": "INR",
 				"set_posting_time": 1,
 			}
+
+		def get_party_name(voucher):
+			# PARTYNAME is the free-text name typed on the invoice; PARTYLEDGERNAME is the actual
+			# Tally ledger (the master). Use the ledger so the party matches the imported masters.
+			if voucher.PARTYLEDGERNAME and voucher.PARTYLEDGERNAME.string and voucher.PARTYLEDGERNAME.string.strip():
+				return voucher.PARTYLEDGERNAME.string.strip()
+			return voucher.PARTYNAME.string.strip() if voucher.PARTYNAME and voucher.PARTYNAME.string else ""
 
 		def voucher_to_invoice(voucher):
 			vtype = voucher.VOUCHERTYPENAME.string.strip()
@@ -562,19 +576,24 @@ class GCTallyMigration(Document):
 
 			invoice = {
 				"doctype": doctype,
-				party_field: voucher.PARTYNAME.string.strip(),
+				party_field: get_party_name(voucher),
 				"tally_guid": voucher.GUID.string.strip(),
 				"tally_voucher_no": voucher.VOUCHERNUMBER.string.strip() if voucher.VOUCHERNUMBER else "",
 				"posting_date": voucher.DATE.string.strip(),
 				"due_date": voucher.DATE.string.strip(),
 				"items": get_voucher_items(voucher, doctype),
-				"taxes": get_voucher_taxes(voucher),
+				"taxes": get_voucher_taxes(voucher, doctype),
 				account_field: account_name,
 				price_list_field: "Tally Price List",
 				"set_posting_time": 1,
 				"disable_rounded_total": 1,
 				"company": self.erpnext_company,
 			}
+			if vtype in ("Debit Note", "Credit Note"):
+				# Returns: Tally records them as separate voucher types; ERPNext needs is_return + negative qty
+				invoice["is_return"] = 1
+				for item in invoice["items"]:
+					item["qty"] = -abs(float(item["qty"]))
 			return invoice
 
 		def get_voucher_items(voucher, doctype):
@@ -626,29 +645,43 @@ class GCTallyMigration(Document):
 				)
 			return items
 
-		def get_voucher_taxes(voucher):
+		def get_voucher_taxes(voucher, doctype=None):
 			ledger_entries = voucher.find_all("ALLLEDGERENTRIES.LIST") + voucher.find_all(
 				"LEDGERENTRIES.LIST"
 			)
 			taxes = []
 			for entry in ledger_entries:
 				if entry.ISPARTYLEDGER.string.strip() == "No":
+					# Zero-value lines (e.g. Rounding Off) carry no AMOUNT tag; skip them instead of failing the whole voucher
+					if not entry.AMOUNT or not entry.AMOUNT.string or not entry.AMOUNT.string.strip():
+						continue
 					tax_account = encode_company_abbr(entry.LEDGERNAME.string.strip(), self.erpnext_company)
+					amount = entry.AMOUNT.string.strip()
+					if doctype == "Purchase Invoice":
+						# Tally stores purchase-side debits (input GST, rounding) as negative and the
+						# purchase ledger itself is the item value already carried by the item rows.
+						if entry.LEDGERNAME.string.strip().upper().startswith("PURCHASE"):
+							continue
+						amount = str(-float(amount))
 					taxes.append(
 						{
 							"charge_type": "Actual",
 							"account_head": tax_account,
 							"description": tax_account,
-							"tax_amount": entry.AMOUNT.string.strip(),
+							"tax_amount": amount,
 							"cost_center": self.default_cost_center,
 						}
 					)
 			return taxes
 
 		def get_party(party):
-			if frappe.db.exists({"doctype": "Supplier", "supplier_name": party}):
+			# A name can exist as both Supplier and Customer (a Tally ledger used on both sides).
+			# The older record reflects the ledger's own group in Tally, so prefer it.
+			sup = frappe.db.get_value("Supplier", {"supplier_name": party}, "creation")
+			cus = frappe.db.get_value("Customer", {"customer_name": party}, "creation")
+			if sup and (not cus or sup <= cus):
 				return "Supplier", encode_company_abbr(self.tally_creditors_account, self.erpnext_company)
-			elif frappe.db.exists({"doctype": "Customer", "customer_name": party}):
+			elif cus:
 				return "Customer", encode_company_abbr(self.tally_debtors_account, self.erpnext_company)
 
 		try:
