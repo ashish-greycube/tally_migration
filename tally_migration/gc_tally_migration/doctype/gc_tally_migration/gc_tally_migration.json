@@ -36,6 +36,10 @@
   "column_break_27",
   "is_day_book_data_processed",
   "is_day_book_data_imported",
+  "voucher_types_section",
+  "sales_voucher_types",
+  "column_break_vt",
+  "purchase_voucher_types",
   "branch_section",
   "branch_mapping",
   "column_break_branch",
@@ -229,6 +233,30 @@
   },
   {
    "depends_on": "is_master_data_imported",
+   "fieldname": "voucher_types_section",
+   "fieldtype": "Section Break",
+   "label": "Voucher Type Mapping"
+  },
+  {
+   "default": "GST SALES\nSLEEP STUDY\nRental Income\nNORMAL SLEEP STUDY\nADVANCED SLEEP STUDY\nNormal Sleep Study - KA\nConsulting Fee\nMachine Installation Charges",
+   "description": "One Tally voucher type per line. These become <b>Sales Invoices</b> (when they carry stock lines), in addition to Tally's standard Sales and Credit Note. Add any new sales type here - no code change needed.",
+   "fieldname": "sales_voucher_types",
+   "fieldtype": "Small Text",
+   "label": "Sales Voucher Types"
+  },
+  {
+   "fieldname": "column_break_vt",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "PURCHASE\nPURCHASE - 5%\nPURCHASE - 18%\nPURCHASE 12%\nPurchase Assets",
+   "description": "One Tally voucher type per line. These become <b>Purchase Invoices</b> (when they carry stock lines), in addition to Tally's standard Purchase and Debit Note.",
+   "fieldname": "purchase_voucher_types",
+   "fieldtype": "Small Text",
+   "label": "Purchase Voucher Types"
+  },
+  {
+   "depends_on": "is_master_data_imported",
    "fieldname": "branch_section",
    "fieldtype": "Section Break",
    "label": "Branch Tagging (optional)"
@@ -281,7 +309,7 @@
  ],
  "grid_page_length": 50,
  "links": [],
- "modified": "2026-12-10 12:00:00.000000",
+ "modified": "2026-12-10 15:00:00.000000",
  "modified_by": "Administrator",
  "module": "GC Tally Migration",
  "name": "GC Tally Migration",

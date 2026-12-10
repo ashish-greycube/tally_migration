@@ -25,6 +25,7 @@ from erpnext.accounts.doctype.chart_of_accounts_importer.chart_of_accounts_impor
 )
 
 from .branch_utils import BranchMap, CoverageStats, voucher_allocations
+from .voucher_types import VoucherTypeStats, voucher_type_sets
 
 PRIMARY_ACCOUNT = "Primary"
 VOUCHER_CHUNK_SIZE = 500
@@ -468,18 +469,12 @@ class GCTallyMigration(Document):
 			return
 		coverage = CoverageStats()
 		unmapped_cost_centres = set()
-		# Voucher types that map to Sales Invoice
-		SALES_VOUCHER_TYPES = [
-			"Sales", "Credit Note",
-			"GST SALES", "SLEEP STUDY", "Rental Income", 
-			"NORMAL SLEEP STUDY", "ADVANCED SLEEP STUDY", "Normal Sleep Study - KA",
-			"Consulting Fee", "Machine Installation Charges",
-		]
-		# Voucher types that map to Purchase Invoice
-		PURCHASE_VOUCHER_TYPES = [
-			"Purchase", "Debit Note",
-			"PURCHASE", "PURCHASE - 5%", "PURCHASE - 18%", "Purchase Assets", "PURCHASE 12%",
-		]
+		# Voucher types that map to Sales / Purchase Invoice: Tally's standard types plus the lists
+		# typed on this document ("Voucher Type Mapping"), so a new type needs no code change.
+		SALES_VOUCHER_TYPES, PURCHASE_VOUCHER_TYPES = voucher_type_sets(
+			self.sales_voucher_types, self.purchase_voucher_types
+		)
+		type_stats = VoucherTypeStats()
 		# Voucher types that map to Purchase Order
 		PURCHASE_ORDER_TYPES = ["Purchase Order"]
 		# Everything else → Journal Entry
@@ -514,6 +509,13 @@ class GCTallyMigration(Document):
 					function = voucher_to_purchase_order
 				else:
 					function = voucher_to_journal_entry
+				if function is voucher_to_invoice:
+					destination = "Sales Invoice" if vtype in SALES_VOUCHER_TYPES else "Purchase Invoice"
+				elif function is voucher_to_purchase_order:
+					destination = "Purchase Order"
+				else:
+					destination = "Journal Entry"
+				type_stats.add(vtype, destination, bool(inventory_entries))
 				try:
 					processed_voucher = function(voucher)
 					if processed_voucher:
@@ -752,6 +754,18 @@ class GCTallyMigration(Document):
 			except Exception:
 				# the report is informational - never fail the processing step over it
 				frappe.log_error(title="Tally Migration: coverage report not attached")
+			try:
+				self._attach_report("voucher_type_summary.csv", type_stats.to_csv())
+			except Exception:
+				frappe.log_error(title="Tally Migration: voucher type report not attached")
+			flagged_types = type_stats.flagged()
+			if flagged_types:
+				self.publish(
+					"Process Day Book Data",
+					_("Voucher types with stock lines imported as Journal Entry (add to Sales/Purchase Voucher "
+					  "Types if they should be invoices): {0}").format(", ".join(flagged_types)),
+					2, 3,
+				)
 			summary = coverage.summary()
 			if summary["mixed_ledgers"]:
 				self.publish(
