@@ -36,6 +36,10 @@
   "column_break_27",
   "is_day_book_data_processed",
   "is_day_book_data_imported",
+  "branch_section",
+  "branch_mapping",
+  "column_break_branch",
+  "default_branch",
   "import_log_section",
   "failed_import_log",
   "fixed_errors_log",
@@ -224,6 +228,28 @@
    "read_only": 1
   },
   {
+   "depends_on": "is_master_data_imported",
+   "fieldname": "branch_section",
+   "fieldtype": "Section Break",
+   "label": "Branch Tagging (optional)"
+  },
+  {
+   "description": "One per line: <b>Tally cost centre = Branch</b>, e.g. <code>Pondicherry Lab = Pondicherry</code>. Cost centres that are not listed are tagged to the default branch below. Needs the Branch accounting dimension. Only used while processing the day book.",
+   "fieldname": "branch_mapping",
+   "fieldtype": "Small Text",
+   "label": "Cost Centre to Branch Mapping"
+  },
+  {
+   "fieldname": "column_break_branch",
+   "fieldtype": "Column Break"
+  },
+  {
+   "description": "Branch (existing Branch record name) for Tally lines with no cost centre, or one not listed on the left.",
+   "fieldname": "default_branch",
+   "fieldtype": "Data",
+   "label": "Default Branch"
+  },
+  {
    "fieldname": "import_log_section",
    "fieldtype": "Section Break",
    "label": "Import Log"
@@ -255,7 +281,7 @@
  ],
  "grid_page_length": 50,
  "links": [],
- "modified": "2026-05-19 15:16:14.942799",
+ "modified": "2026-12-10 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "GC Tally Migration",
  "name": "GC Tally Migration",

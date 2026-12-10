@@ -24,8 +24,11 @@ from erpnext.accounts.doctype.chart_of_accounts_importer.chart_of_accounts_impor
 	unset_existing_data,
 )
 
+from .branch_utils import BranchMap, CoverageStats, voucher_allocations
+
 PRIMARY_ACCOUNT = "Primary"
 VOUCHER_CHUNK_SIZE = 500
+
 
 
 @frappe.whitelist()
@@ -423,7 +426,48 @@ class GCTallyMigration(Document):
 		finally:
 			self.set_status()
 
+	def _setup_branch_mapping(self):
+		"""Return a BranchMap from this migration's "Cost Centre to Branch Mapping" and
+		"Default Branch" fields, or None when branch tagging is not wanted / not possible.
+
+		The mapping is migration-only input: nothing is added to the Branch records, and
+		not every Tally cost centre needs a Branch (unlisted ones use the default)."""
+		if not (self.branch_mapping or self.default_branch):
+			return None
+		if not frappe.get_meta("Journal Entry Account").has_field("branch"):
+			return None
+		branch_map = BranchMap.from_text(self.branch_mapping, self.default_branch)
+		unknown = sorted(b for b in branch_map.branches() if not frappe.db.exists("Branch", b))
+		if unknown:
+			frappe.throw(_("Branch not found: {0}. Create it first or fix the mapping.").format(", ".join(unknown)))
+		return branch_map if branch_map else None
+
+	def _attach_report(self, file_name, content):
+		"""Attach a text report (e.g. the cost-centre coverage CSV) to this document."""
+		frappe.get_doc(
+			{
+				"doctype": "File",
+				"file_name": file_name,
+				"attached_to_doctype": self.doctype,
+				"attached_to_name": self.name,
+				"content": content,
+				"is_private": True,
+			}
+		).insert(ignore_if_duplicate=True)
+
 	def _process_day_book_data(self):
+		# Cost-centre -> Branch map (None => branch tagging not set up) and the coverage
+		# check that flags ledgers tagged on only some of their lines.
+		try:
+			branch_map = self._setup_branch_mapping()
+		except Exception:
+			# e.g. a mapping that names a Branch that does not exist: fail the step visibly
+			self.publish("Process Day Book Data", _("Process Failed"), -1, 5)
+			self.log()
+			self.set_status()
+			return
+		coverage = CoverageStats()
+		unmapped_cost_centres = set()
 		# Voucher types that map to Sales Invoice
 		SALES_VOUCHER_TYPES = [
 			"Sales", "Credit Note",
@@ -454,6 +498,9 @@ class GCTallyMigration(Document):
 				vtype = voucher.VOUCHERTYPENAME.string.strip()
 				if vtype == "Delivery Note":
 					continue
+				coverage.add(voucher)
+				if branch_map:
+					unmapped_cost_centres.update(branch_map.unmapped(voucher_allocations(voucher)))
 				inventory_entries = (
 					voucher.find_all("INVENTORYENTRIES.LIST")
 					+ voucher.find_all("ALLINVENTORYENTRIES.LIST")
@@ -487,6 +534,8 @@ class GCTallyMigration(Document):
 					"account": encode_company_abbr(entry.LEDGERNAME.string.strip(), self.erpnext_company),
 					"cost_center": self.default_cost_center,
 				}
+				if branch_map:
+					account["branch"] = branch_map.for_entry(entry)
 				if entry.ISPARTYLEDGER.string.strip() == "Yes" or not frappe.db.exists("Account", account["account"]):
 					party_details = get_party(entry.LEDGERNAME.string.strip())
 					if party_details:
@@ -589,6 +638,13 @@ class GCTallyMigration(Document):
 				"disable_rounded_total": 1,
 				"company": self.erpnext_company,
 			}
+			if branch_map:
+				# Branch = the cost centre carrying most of the voucher's P&L-side amount
+				# (party lines excluded); untagged vouchers fall to the default branch.
+				branch = branch_map.for_voucher(voucher)
+				invoice["branch"] = branch
+				for row in invoice["items"] + invoice["taxes"]:
+					row["branch"] = branch
 			if vtype in ("Debit Note", "Credit Note"):
 				# Returns: Tally records them as separate voucher types; ERPNext needs is_return + negative qty
 				invoice["is_return"] = 1
@@ -690,6 +746,35 @@ class GCTallyMigration(Document):
 
 			self.publish("Process Day Book Data", _("Processing Vouchers"), 2, 3)
 			vouchers = get_vouchers(collection)
+
+			try:
+				self._attach_report("cost_centre_coverage.csv", coverage.to_csv())
+			except Exception:
+				# the report is informational - never fail the processing step over it
+				frappe.log_error(title="Tally Migration: coverage report not attached")
+			summary = coverage.summary()
+			if summary["mixed_ledgers"]:
+				self.publish(
+					"Process Day Book Data",
+					_("{0} ledger(s) are tagged with a cost centre on only some lines "
+					  "(untagged amount {1}) - see cost_centre_coverage.csv").format(
+						summary["mixed_ledgers"], round(summary["mixed_untagged_amount"], 2)),
+					2, 3,
+				)
+			if unmapped_cost_centres:
+				self.publish(
+					"Process Day Book Data",
+					_("Cost centres not mapped to any branch (tagged to the default branch): {0}").format(
+						", ".join(sorted(unmapped_cost_centres))),
+					2, 3,
+				)
+			if not branch_map:
+				self.publish(
+					"Process Day Book Data",
+					_("Branch tagging skipped: create the Branch accounting dimension and "
+					  "set the Cost Centre to Branch Mapping / Default Branch on this document."),
+					2, 3,
+				)
 
 			self.publish("Process Day Book Data", _("Done"), 3, 3)
 			self.dump_processed_data({"vouchers": vouchers})
